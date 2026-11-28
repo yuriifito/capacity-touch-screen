@@ -37,6 +37,15 @@
 // this just repeats the same values.
 #define FRAME_PERIOD_MS 10
 
+// Touch sensor timing (ESP32-S3), passed to touchSetCycles():
+//   TOUCH_MEAS_CYCLES  - charge/discharge cycles per measurement of one line.
+//                        More cycles = bigger values and less noise (better
+//                        signal-to-noise for weak lines), but a slower scan.
+//                        Default 500; try 1000..4000 if a line is too weak.
+//   TOUCH_SLEEP_CYCLES - pause between scans (RTC slow clock ticks). Default 0xF.
+#define TOUCH_MEAS_CYCLES  500
+#define TOUCH_SLEEP_CYCLES 0xF
+
 // ---- Serial ----------------------------------------------------------------
 // Protocol (one line per frame, text, readable in any serial monitor):
 //   M <r0> .. <r5> <c0> .. <c5>      raw touchRead() values, rows first

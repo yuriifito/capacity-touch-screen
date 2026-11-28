@@ -43,13 +43,18 @@ void setup() {
   Serial.begin(SERIAL_BAUD);
   delay(500);
 
+  // Must come before the first touchRead(): that call initialises the sensor
+  // with these values.
+  touchSetCycles(TOUCH_MEAS_CYCLES, TOUCH_SLEEP_CYCLES);
+
   // The first touchRead() of a pin configures its touch channel and adds it
   // to the background scan (~20 ms each), so do it for all lines up front.
   for (int i = 0; i < NUM_ROWS; i++) touchRead(kRowPins[i]);
   for (int i = 0; i < NUM_COLS; i++) touchRead(kColPins[i]);
   delay(100);  // let the FSM finish a full scan with every channel enabled
 
-  Serial.printf("# touch matrix ready: %d rows x %d cols\n", NUM_ROWS, NUM_COLS);
+  Serial.printf("# touch matrix ready: %d rows x %d cols, %d meas cycles\n",
+                NUM_ROWS, NUM_COLS, TOUCH_MEAS_CYCLES);
   printPins("row", kRowPins, NUM_ROWS);
   printPins("col", kColPins, NUM_COLS);
 }
