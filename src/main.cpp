@@ -1,106 +1,71 @@
 #include <Arduino.h>
 #include "config.h"
 
-// One captured discharge curve.
-static uint16_t raw[NUM_SAMPLES];   // ADC readings (0..4095)
-static uint32_t t_us[NUM_SAMPLES];  // time since release, microseconds
-static uint16_t raw_charged;        // ADC reading while CHARGE_PIN is still HIGH
+// Touch matrix readout: measure the capacitance of every row and column line
+// with the ESP32-S3 hardware touch sensor and stream the raw values.
+// Finding the finger position is done on the PC side for now
+// (tools/plot_discharge_matrix.py).
 
-static void chargeStrip() {
-  digitalWrite(CHARGE_PIN, HIGH);
-  delayMicroseconds(CHARGE_TIME_US);
+static constexpr uint8_t kRowPins[NUM_ROWS] = ROW_PINS;
+static constexpr uint8_t kColPins[NUM_COLS] = COL_PINS;
+static constexpr int kNumLines = NUM_ROWS + NUM_COLS;
+
+// ---- Compile-time checks of the pin lists ----------------------------------
+// (recursive constexpr: the framework builds with C++11, no loops allowed)
+constexpr bool allTouchPins(const uint8_t* p, int n) {
+  return n == 0 || (p[0] >= 1 && p[0] <= 14 && p[0] != 3 && allTouchPins(p + 1, n - 1));
+}
+constexpr bool contains(const uint8_t* p, int n, uint8_t v) {
+  return n > 0 && (p[0] == v || contains(p + 1, n - 1, v));
+}
+constexpr bool allDistinct(const uint8_t* p, int n) {
+  return n <= 1 || (!contains(p + 1, n - 1, p[0]) && allDistinct(p + 1, n - 1));
+}
+constexpr bool noCommon(const uint8_t* a, int na, const uint8_t* b, int nb) {
+  return na == 0 || (!contains(b, nb, a[0]) && noCommon(a + 1, na - 1, b, nb));
 }
 
-static void releaseStrip() {
-  // Drive LOW: C discharges through R into the pin.
-  digitalWrite(CHARGE_PIN, LOW);
-}
+static_assert(sizeof(kRowPins) == NUM_ROWS, "ROW_PINS must list exactly NUM_ROWS pins");
+static_assert(sizeof(kColPins) == NUM_COLS, "COL_PINS must list exactly NUM_COLS pins");
+static_assert(allTouchPins(kRowPins, NUM_ROWS) && allTouchPins(kColPins, NUM_COLS),
+              "every line must be on a touch pin: GPIO1..GPIO14, except strapping GPIO3");
+static_assert(allDistinct(kRowPins, NUM_ROWS) && allDistinct(kColPins, NUM_COLS) &&
+                  noCommon(kRowPins, NUM_ROWS, kColPins, NUM_COLS),
+              "each line needs its own pin");
 
-static void captureDischarge() {
-  chargeStrip();
-  raw_charged = analogRead(SENSE_PIN);  // diagnostic: should be ~3300 mV
-  releaseStrip();
-  const uint32_t t0 = micros();
-  for (int i = 0; i < NUM_SAMPLES; i++) {
-    raw[i] = analogRead(SENSE_PIN);
-    t_us[i] = micros() - t0;
-#if SAMPLE_INTERVAL_US > 0
-    delayMicroseconds(SAMPLE_INTERVAL_US);
-#endif
-  }
-}
-
-// Text protocol, easy to read in any serial monitor:
-//   B <count> <mV while charging>
-//   <t_us>,<mV>
-//   ...
-//   E
-static void sendBurst() {
-  Serial.printf("B %d %lu\n", NUM_SAMPLES,
-                (unsigned long)((uint32_t)raw_charged * 3300 / 4095));
-  for (int i = 0; i < NUM_SAMPLES; i++) {
-    // Linear approximation for 11 dB attenuation (~0..3.1 V usable).
-    // Good enough for comparing discharge times.
-    const uint32_t mv = (uint32_t)raw[i] * 3300 / 4095;
-    Serial.printf("%lu,%lu\n", (unsigned long)t_us[i], (unsigned long)mv);
-  }
-  Serial.print("E\n");
-}
-
-// DC leak test: pin is HIGH forever, node settles at the divider voltage
-//   V = V_HIGH * R_leak / (R + R_leak)  ->  R_leak = R * V / (V_HIGH - V)
-static void dcLeakTest() {
-  uint64_t sum = 0;
-  int saturated = 0;
-  const int n = 200;
-  for (int i = 0; i < n; i++) {
-    if (analogRead(SENSE_PIN) >= 4090) saturated++;
-    sum += analogReadMilliVolts(SENSE_PIN);  // calibrated mV
-    // Slow sampling on purpose: every conversion pulls a little charge from the
-    // node, and through a megaohm resistor fast sampling would itself look like a leak.
-    delay(1);
-  }
-  const double v = (double)sum / n;
-  Serial.printf("# DC: node = %.0f mV", v);
-  if (saturated > n / 2) {
-    Serial.print("  ->  ADC at its top limit (node > ~3.1 V): leak too small to see"
-                 " with this R; use a bigger R_SERIES\n");
-  } else if (v < V_HIGH_MV - 30) {
-    const double r_leak = (double)R_SERIES_OHMS * v / (V_HIGH_MV - v);
-    Serial.printf("  ->  R_leak ~ %.2f MOhm\n", r_leak / 1e6);
-  } else {
-    Serial.print("  ->  no measurable leak (node ~ V_HIGH)\n");
-  }
+static void printPins(const char* name, const uint8_t* pins, int n) {
+  Serial.printf("# %s pins:", name);
+  for (int i = 0; i < n; i++) Serial.printf(" %u", pins[i]);
+  Serial.print("\n");
 }
 
 void setup() {
   Serial.begin(SERIAL_BAUD);
-
-  analogReadResolution(12);
-  analogSetPinAttenuation(SENSE_PIN, ADC_11db);  // full 0..3.3 V range
-  analogRead(SENSE_PIN);                         // attach pin to ADC1
-
-  pinMode(CHARGE_PIN, OUTPUT);
-  digitalWrite(CHARGE_PIN, LOW);
   delay(500);
-  Serial.print("# capacitive strip test bench ready\n");
+
+  // The first touchRead() of a pin configures its touch channel and adds it
+  // to the background scan (~20 ms each), so do it for all lines up front.
+  for (int i = 0; i < NUM_ROWS; i++) touchRead(kRowPins[i]);
+  for (int i = 0; i < NUM_COLS; i++) touchRead(kColPins[i]);
+  delay(100);  // let the FSM finish a full scan with every channel enabled
+
+  Serial.printf("# touch matrix ready: %d rows x %d cols\n", NUM_ROWS, NUM_COLS);
+  printPins("row", kRowPins, NUM_ROWS);
+  printPins("col", kColPins, NUM_COLS);
 }
 
 void loop() {
-#if TOUCH_READ_TEST
-  // "T <value>": one hardware touch measurement per line.
-  pinMode(CHARGE_PIN, INPUT);  // high-Z: keep the RC resistor out of the way
-  Serial.printf("T %lu\n", (unsigned long)touchRead(SENSE_PIN));
-  delay(TOUCH_PERIOD_MS);
-  return;
-#endif
-#if DC_LEAK_TEST
-  digitalWrite(CHARGE_PIN, HIGH);
-  dcLeakTest();
-  delay(500);
-  return;
-#endif
-  captureDischarge();
-  sendBurst();
-  delay(CYCLE_PERIOD_MS);
+  static uint32_t values[kNumLines];
+  for (int i = 0; i < NUM_ROWS; i++) values[i] = touchRead(kRowPins[i]);
+  for (int i = 0; i < NUM_COLS; i++) values[NUM_ROWS + i] = touchRead(kColPins[i]);
+
+  // "M r0 .. r5 c0 .. c5"
+  char buf[16 * kNumLines + 4];
+  int len = snprintf(buf, sizeof(buf), "M");
+  for (int i = 0; i < kNumLines; i++)
+    len += snprintf(buf + len, sizeof(buf) - len, " %lu", (unsigned long)values[i]);
+  buf[len++] = '\n';
+  Serial.write(buf, len);
+
+  delay(FRAME_PERIOD_MS);
 }

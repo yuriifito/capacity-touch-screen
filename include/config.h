@@ -1,59 +1,44 @@
 #pragma once
 // ============================================================================
-//  Test-bench configuration: ONE copper strip.
+//  Touch matrix configuration: 6 horizontal + 6 vertical copper lines.
 //  Edit the values below to match your wiring.
 // ============================================================================
 //
-//  Wiring (one strip):
+//  Every line goes straight to its own touch-capable GPIO (no resistor):
 //
-//     CHARGE_PIN ──[ R ]──┬── SENSE_PIN (ADC1)
-//                         │
-//                        ═╪═  C  (copper strip, or a test capacitor)
-//                         │
-//                        GND
+//            C0  C1  C2  C3  C4  C5     <- vertical lines   (COL_PINS)
+//            |   |   |   |   |   |
+//     R0 ----+---+---+---+---+---+--
+//     R1 ----+---+---+---+---+---+--
+//     R2 ----+---+---+---+---+---+--    <- horizontal lines (ROW_PINS)
+//     R3 ----+---+---+---+---+---+--
+//     R4 ----+---+---+---+---+---+--
+//     R5 ----+---+---+---+---+---+--
 //
-//  Cycle: CHARGE_PIN = HIGH -> C charges to 3.3 V through R.
-//         CHARGE_PIN = LOW  -> C discharges through the same R into the pin;
-//         SENSE_PIN samples the voltage with ADC1 (exponential, tau = R*C).
-//  A finger adds capacitance -> larger RC -> slower discharge.
+//  The ESP32-S3 touch sensor measures the self-capacitance of each line to
+//  ground. A finger adds capacitance to the row AND the column under it, so
+//  the (row, col) pair with the biggest increase is the finger position.
+//  On ESP32-S3 the touchRead() value goes UP when a finger touches.
+//
+//  The touch FSM scans all configured channels in the background; lines that
+//  are not being measured at the moment are connected to GND by the hardware.
 
 // ---- Pins ------------------------------------------------------------------
-// SENSE_PIN must be an ADC1 pin. On ESP32-S3: GPIO1 .. GPIO10.
-// (ADC2 conflicts with Wi-Fi, so we stay on ADC1.)
-#define SENSE_PIN   4
-// Any free GPIO that can be an output.
-#define CHARGE_PIN  5
+// Touch-capable pins on ESP32-S3: GPIO1 .. GPIO14 (14 channels).
+// GPIO3 is a strapping pin, so it is left free.
+#define NUM_ROWS 6
+#define NUM_COLS 6
+#define ROW_PINS { 1,  2,  4,  5,  6,  7}   // R0 .. R5 (top -> bottom)
+#define COL_PINS { 8,  9, 10, 11, 12, 13}   // C0 .. C5 (left -> right)
 
 // ---- Measurement -----------------------------------------------------------
-// Pick these from tau = R*C (now R = 1 MOhm, C = 160 pF -> tau = 160 us).
-// One ADC sample takes ~61 us.
-#define CHARGE_TIME_US     1000   // >= 5*tau, so C reaches ~3.3 V
-#define NUM_SAMPLES        20     // ~20 * 61 us = 1.2 ms ~ 7*tau: whole decay visible
-#define SAMPLE_INTERVAL_US 0      // extra delay between samples (0 = as fast as possible)
-#define CYCLE_PERIOD_MS    20     // pause between charge/discharge cycles
-
-// ---- DC leak test ----------------------------------------------------------
-// 1 = keep CHARGE_PIN HIGH all the time and print the steady node voltage
-//     plus the estimated leak resistance (no discharge curves).
-// 0 = normal charge/discharge measurement.
-#define DC_LEAK_TEST   0
-#define R_SERIES_OHMS  1000000UL  // the resistor between CHARGE_PIN and the node
-#define V_HIGH_MV      3300       // CHARGE_PIN HIGH level (measure it with a multimeter)
-
-// ---- Built-in touch sensor test -------------------------------------------
-// 1 = use the ESP32-S3 hardware touch sensor: touchRead(SENSE_PIN) instead of
-//     the RC discharge. The plate only needs to be on SENSE_PIN (GPIO1..14);
-//     CHARGE_PIN is switched to high-Z so the resistor does not interfere.
-//     On ESP32-S3 the value goes UP when a finger touches.
-#define TOUCH_READ_TEST    1
-#define TOUCH_PERIOD_MS    10     // one touchRead() every N ms
+// One frame = one touchRead() of every line. The hardware refreshes each
+// channel only a few hundred times per second, so going much faster than
+// this just repeats the same values.
+#define FRAME_PERIOD_MS 10
 
 // ---- Serial ----------------------------------------------------------------
+// Protocol (one line per frame, text, readable in any serial monitor):
+//   M <r0> .. <r5> <c0> .. <c5>      raw touchRead() values, rows first
+//   # ...                            info / status messages
 #define SERIAL_BAUD 921600
-
-// ---- Sanity check ----------------------------------------------------------
-static_assert(SENSE_PIN >= 1 && SENSE_PIN <= 10,
-              "SENSE_PIN must be an ADC1 pin (GPIO1..GPIO10 on ESP32-S3)");
-static_assert(!(DC_LEAK_TEST && TOUCH_READ_TEST),
-              "enable only one of DC_LEAK_TEST / TOUCH_READ_TEST");
-static_assert(SENSE_PIN != CHARGE_PIN, "SENSE_PIN and CHARGE_PIN must differ");
