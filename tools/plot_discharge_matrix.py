@@ -129,6 +129,7 @@ class Reader(threading.Thread):
         self.trail = []          # recent (row, col) positions while touched
         self.count = 0           # frames received in total
         self.arrivals = []       # PC time of recent frames, for the update rate
+        self.backlog = 0         # frames waiting unread in the serial buffer
         self.csv = None
         if csv_path:
             self.csv_file = open(csv_path, "w", newline="")
@@ -189,24 +190,39 @@ class Reader(threading.Thread):
                 time.sleep(1)
 
     def read_loop(self, ser):
+        # Read everything that is waiting in one go instead of line by line:
+        # far fewer Python calls, so this thread empties the OS buffer quickly
+        # even while the GUI thread is busy drawing.
+        buf = b""
         while not self.stop_event.is_set():
-            line = ser.readline().decode(errors="ignore").strip()
-            if not line:
+            chunk = ser.read(ser.in_waiting or 1)  # blocks (timeout) only when idle
+            if not chunk:
                 continue
-            if line.startswith("#"):
-                print(line)  # status messages from the board
-                if "ready" in line:
-                    self.recapture_baseline()  # board was reset
-                continue
-            if not line.startswith("M"):
-                continue
-            # Lines can arrive damaged (e.g. right after connecting) - drop them.
-            try:
-                frame = [int(p) for p in line.split()[1:]]
-            except ValueError:
-                continue
-            if len(frame) == NUM_LINES:
-                self.push_frame(frame)
+            buf += chunk
+            *lines, buf = buf.split(b"\n")
+            # frames still waiting in the OS / USB buffer = how far behind we are
+            self.backlog = ser.in_waiting // 90  # ~90 bytes per "M ..." line
+            for raw_line in lines:
+                self.handle_line(raw_line.decode(errors="ignore").strip())
+
+    def handle_line(self, line):
+        """One text line from the board: "# ..." status or "M ..." frame."""
+        if not line:
+            return
+        if line.startswith("#"):
+            print(line)  # status messages from the board
+            if "ready" in line:
+                self.recapture_baseline()  # board was reset
+            return
+        if not line.startswith("M"):
+            return
+        # Lines can arrive damaged (e.g. right after connecting) - drop them.
+        try:
+            frame = [int(p) for p in line.split()[1:]]
+        except ValueError:
+            return
+        if len(frame) == NUM_LINES:
+            self.push_frame(frame)
 
     def replay(self):
         """Play a CSV saved with --csv at its original speed."""
@@ -239,7 +255,7 @@ def main():
     reader.start()
 
     app = pg.mkQApp("Touch matrix")
-    pg.setConfigOptions(antialias=True, background="w", foreground="k")
+    pg.setConfigOptions(antialias=False, background="w", foreground="k")
     win = pg.GraphicsLayoutWidget(title="Touch matrix")
     win.resize(1400, 850)
 
@@ -253,7 +269,7 @@ def main():
         p.setXRange(-HISTORY + 1, 0, padding=0.01)
         p.showGrid(x=True, y=True, alpha=0.3)
         p.addLegend(offset=(10, 10))
-        curves = [p.plot(pen=pg.mkPen(COLORS[i % len(COLORS)], width=2), name=n)
+        curves = [p.plot(pen=pg.mkPen(COLORS[i % len(COLORS)], width=1), name=n)
                   for i, n in enumerate(names)]
         return p, curves
 
@@ -391,7 +407,8 @@ def main():
         rate = (len(arrivals) - 1) / (arrivals[-1] - arrivals[0]) if len(arrivals) > 1 else 0
         state = "" if res is None or res.ready else \
             f" | BASELINE {res.collected}/{params.baseline_frames} - don't touch"
-        win.setWindowTitle(f"{reader.status} | {rate:.0f} frames/s{state}"
+        win.setWindowTitle(f"{reader.status} | {rate:.0f} frames/s"
+                           f" | backlog {reader.backlog} frames{state}"
                            f" | B = new baseline, R = raw/delta")
         if count == last_count[0] or res is None:
             return  # nothing new - don't redraw
@@ -455,7 +472,7 @@ def main():
 
     timer = QtCore.QTimer()
     timer.timeout.connect(update)
-    timer.start(30)
+    timer.start(50)  # 20 redraws/s is plenty for the eye; drawing is the costly part
 
     # Ctrl+C in the terminal: Qt's C++ loop blocks Python's default handler,
     # so install our own that closes the window. The timer above keeps
